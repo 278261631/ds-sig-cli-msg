@@ -15,6 +15,7 @@ from signal_deepseek.dsh_bridge import (
     DshCommandProcessor,
     DshSessionChat,
     create_chat_backend,
+    default_chat_target,
     load_chat_target,
     save_chat_target,
 )
@@ -28,8 +29,11 @@ from tests.conftest import (
 )
 
 
-def test_chat_target_defaults_to_independent_deepseek_and_roundtrips(tmp_path: Path) -> None:
-    assert load_chat_target(tmp_path) == ChatTarget()
+def test_chat_target_defaults_to_workspace_session_and_roundtrips(tmp_path: Path) -> None:
+    default = default_chat_target(tmp_path)
+    assert load_chat_target(tmp_path) == default
+    assert default.backend == "dsh_session" and default.session_id == "auto"
+    assert default.workspace_path == str(tmp_path.resolve())
     target = ChatTarget(
         backend="dsh_session",
         workspace_path=r"D:\work\demo",
@@ -43,27 +47,23 @@ def test_chat_target_defaults_to_independent_deepseek_and_roundtrips(tmp_path: P
     fixed = ChatTarget(backend="dsh_session", workspace_path=r"D:\work\demo", session_id="session-1234567890")
     assert "session-123456" in fixed.label
     (tmp_path / "state" / "chat-target.json").write_text("{bad json", encoding="utf-8")
-    assert load_chat_target(tmp_path) == ChatTarget()
+    assert load_chat_target(tmp_path) == default
 
 
-def test_create_chat_backend_selects_dsh_only_when_target_saved(tmp_path: Path) -> None:
+def test_create_chat_backend_defaults_to_dsh_and_honours_explicit_independent(tmp_path: Path) -> None:
     config = make_config(tmp_path)
+    dsh, selected = create_chat_backend(config)
+    try:
+        assert isinstance(dsh, DshSessionChat)
+        assert dsh.uses_dsh_session and selected.is_dsh and selected.session_id == "auto"
+    finally:
+        dsh.close()
+    save_chat_target(tmp_path, ChatTarget())  # explicit choice via UI / dsh:off
     direct, target = create_chat_backend(config)
     try:
         assert isinstance(direct, DeepSeekClient) and not target.is_dsh
     finally:
         direct.close()
-    save_chat_target(
-        tmp_path,
-        ChatTarget(backend="dsh_session", workspace_path=r"D:\work\demo", session_id="auto"),
-    )
-    dsh, selected = create_chat_backend(config)
-    try:
-        assert isinstance(dsh, DshSessionChat)
-        assert dsh.uses_dsh_session and selected.is_dsh
-        assert "demo" in dsh.label
-    finally:
-        dsh.close()
 
 
 class _FakeClient:
@@ -150,6 +150,7 @@ class _FakeAdapter:
 
 def _processor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[DshCommandProcessor, _FakeAdapter]:
     config = make_config(tmp_path)
+    save_chat_target(tmp_path, ChatTarget())  # legacy explicit-independent scenarios
     processor = DshCommandProcessor(config)
     adapter = _FakeAdapter()
     monkeypatch.setattr(processor, "_client", lambda: adapter)
@@ -220,6 +221,7 @@ def test_bridge_intercepts_dsh_command_without_calling_model_and_applies_backend
 
 def _menu_processor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[DshCommandProcessor, _FakeAdapter, Store]:
     config = make_config(tmp_path)
+    save_chat_target(tmp_path, ChatTarget())  # start menu tests from independent mode
     store = Store(tmp_path / "bridge.sqlite3")
     processor = DshCommandProcessor(config, store)
     adapter = _FakeAdapter()

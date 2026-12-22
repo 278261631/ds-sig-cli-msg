@@ -49,10 +49,20 @@ def _target_file(root: Path) -> Path:
     return root / "state" / "chat-target.json"
 
 
+def default_chat_target(root: Path) -> ChatTarget:
+    """Default to the current project's DSH workspace, following its active session."""
+
+    return ChatTarget(
+        backend="dsh_session",
+        workspace_path=str(root.resolve()),
+        session_id="auto",
+    )
+
+
 def load_chat_target(root: Path) -> ChatTarget:
     path = _target_file(root)
     if not path.is_file():
-        return ChatTarget()
+        return default_chat_target(root)
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         backend = str(raw.get("backend", "deepseek"))
@@ -61,7 +71,7 @@ def load_chat_target(root: Path) -> ChatTarget:
         workspace = str(raw.get("workspace_path", "")).strip()
         session = str(raw.get("session_id", "auto")).strip() or "auto"
         if backend == "dsh_session" and not workspace:
-            return ChatTarget()
+            return default_chat_target(root)
         return ChatTarget(
             backend=backend,
             workspace_path=workspace,
@@ -69,7 +79,7 @@ def load_chat_target(root: Path) -> ChatTarget:
             session_id=session,
         )
     except (OSError, ValueError, TypeError, AttributeError):
-        return ChatTarget()
+        return default_chat_target(root)
 
 
 def save_chat_target(root: Path, target: ChatTarget) -> None:

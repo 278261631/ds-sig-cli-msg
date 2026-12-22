@@ -16,7 +16,7 @@
 - 已用手机 Signal 扫码关联账号并把账号写入 `SIGNAL_ACCOUNT`；`.\run.ps1 doctor` 的全部必需项通过。
 - 已真实验证 Note to Self：先用 `send --self` 发送了不经过模型的 Signal 链路测试消息，再用 `ask --self` 由 DeepSeek 真实生成并通过 Signal 发送测试问候；两次命令均退出 0，signal-cli 报告发送成功。
 - 已真实验证 **Note to Self 全部接管双向链路**：手机发出的无前缀文本被识别为提问，DeepSeek 生成回答并以 `deepseek-harness-work:` 前缀通过 Signal 发回；手机确认收到带前缀回复，服务日志显示仅处理一次、未发生回复循环。
-- `.env` 当前设置了 `SIGNAL_SELF_CHAT_ENABLED=true`，助手现在由**系统托盘 GUI 应用**在后台运行：启动后不显示窗口，只在桌面右下角通知区域显示带绿色运行状态点的图标。独立机器人账号的白名单双向模式也已实现并通过自动化/本地回环测试，但本机没有机器人账号，未做真实投递。
+- `.env` 当前设置了 `SIGNAL_SELF_CHAT_ENABLED=true`，助手现在由**系统托盘 GUI 应用**在后台运行：启动后不显示窗口，只在桌面右下角通知区域显示带绿色运行状态点的图标。**默认对话目标是 DSH 工作区 `E:\github\single-cli-msg`，Session 自动跟随最后一个活跃的非空未归档会话**；该选择已保存到本机 `state/chat-target.json`。独立 DeepSeek 仍可通过 `dsh` → `5` 或托盘选择。独立机器人账号的白名单双向模式已实现并通过测试，但本机没有机器人账号，未做真实投递。
 
 ## 桌面 UI：右下角托盘图标（推荐入口）
 
@@ -68,7 +68,7 @@
 - **对话后端**：`独立 DeepSeek 对话`（原有行为，直接调 DeepSeek API，历史在桥接 SQLite）或 `DSH 工作区会话`。
 - **工作区**：当前 DSH 的工作区标题与路径。
 - **Session**：`自动 · 最后一个活跃 Session`，或工作区内具体某条 Session（标题、短 ID、运行状态；归档的不列出）。
-- **应用并重启**：选择保存到本机 `state/chat-target.json`（未提交）并自动重启助手。默认仍是独立 DeepSeek，直到在 UI 选择 DSH 目标。
+- **默认值**：没有保存选择时，默认使用当前项目根目录工作区（本机为 `E:\github\single-cli-msg`）的 DSH 会话，Session 自动跟随最近活跃的非空未归档会话。选择会保存到本机 `state/chat-target.json`（未提交）并自动重启助手；显式选择独立 DeepSeek 也会被记住，`dsh:off` 同效。当前本机默认已保存为上述 DSH 工作区。
 
 ### 在 Note to Self 里发送 `dsh`，回复序号选择
 
