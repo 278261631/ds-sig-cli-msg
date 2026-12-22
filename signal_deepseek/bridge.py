@@ -10,7 +10,8 @@ from enum import Enum
 from typing import Any
 
 from .config import Config, normalize_identifier
-from .errors import DeepSeekError, SignalError
+from .dsh_bridge import CommandResult, DshCommandProcessor, create_chat_backend
+from .errors import BridgeError, DeepSeekError, SignalError
 from .signal_cli import SignalRpcClient
 from .store import Store
 
@@ -228,6 +229,21 @@ class Bridge:
         self.store = store
         self.allowed = {normalize_identifier(item) for item in config.signal_allowed_senders}
         self.external_session = bool(getattr(deepseek, "uses_dsh_session", False))
+        self.commands = DshCommandProcessor(config)
+
+    def close(self) -> None:
+        closer = getattr(self.deepseek, "close", None)
+        if callable(closer):
+            closer()
+
+    def _reload_backend(self) -> None:
+        new_backend, _target = create_chat_backend(self.config)
+        old = self.deepseek
+        self.deepseek = new_backend
+        self.external_session = bool(getattr(new_backend, "uses_dsh_session", False))
+        closer = getattr(old, "close", None)
+        if callable(closer):
+            closer()
 
     def _is_self(self, message: IncomingMessage) -> bool:
         own_identifiers = {
@@ -321,6 +337,23 @@ class Bridge:
         # cannot send the same answer twice. A crash between here and send may
         # lose one reply; it will never spam the phone.
         self.store.mark_processed(message.dedupe_key)
+        if self.commands.handles(message.text):
+            result: CommandResult = self.commands.handle(message.text)
+            if result.reload_backend:
+                try:
+                    self._reload_backend()
+                    logger.info("控制命令已切换对话后端：%s", result.reply.splitlines()[0])
+                except BridgeError as exc:
+                    logger.error("控制命令切换后端失败：%s", exc)
+                    return self._reply_with_error(message, f"切换后端失败：{exc}")
+            chunks = self._outgoing_chunks(message, result.reply)
+            try:
+                self._deliver(message, chunks)
+            except SignalError as exc:
+                logger.error("发送控制命令回复失败：%s", exc)
+                return HandleResult(Outcome.FAILED, str(exc))
+            logger.info("已执行对话控制命令：sender=%s chars=%d", message.reply_to, len(message.text))
+            return HandleResult(Outcome.REPLIED, "control command")
         history = (
             []
             if self.external_session

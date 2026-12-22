@@ -200,6 +200,261 @@ class DshSessionChat:
         raise DshAdapterError(f"DSH 会话未返回可用回答（status={status}）。")
 
 
+@dataclass(frozen=True)
+class CommandResult:
+    reply: str
+    reload_backend: bool = False
+
+
+class DshCommandProcessor:
+    """Bridge-level control commands entered in the Signal conversation as ``dsh:...``."""
+
+    PREFIX = "dsh:"
+
+    def __init__(self, config: Config):
+        self.config = config
+
+    def handles(self, text: str) -> bool:
+        return text.strip().lower().startswith(self.PREFIX)
+
+    def _client(self) -> DshAdapterClient:
+        return DshAdapterClient(self.config)
+
+    @staticmethod
+    def _workspace_display(workspace: dict[str, Any]) -> str:
+        title = workspace.get("title") or Path(str(workspace.get("path") or "")).name
+        return f"{title} — {workspace.get('path')}"
+
+    @staticmethod
+    def _match_workspace(workspaces: list[dict[str, Any]], query: str) -> tuple[list[dict[str, Any]], str]:
+        raw = query.strip().strip("`\"'")
+        if not raw:
+            return [], ""
+        low = raw.lower()
+        exact = [
+            w for w in workspaces
+            if low in {
+                str(w.get("workspaceId", "")).lower(),
+                str(w.get("title", "")).lower(),
+                str(w.get("path", "")).lower().rstrip("\\/"),
+            }
+        ]
+        if exact:
+            return exact, "exact"
+        partial = [
+            w for w in workspaces
+            if low in str(w.get("title", "")).lower() or low in str(w.get("path", "")).lower()
+        ]
+        return partial, "partial"
+
+    def _resolve_current_workspace(self, targets: dict[str, Any], target: ChatTarget) -> dict[str, Any] | None:
+        wanted = target.workspace_path.lower().rstrip("\\/")
+        return next(
+            (w for w in targets.get("workspaces", []) if str(w.get("path", "")).lower().rstrip("\\/") == wanted),
+            None,
+        )
+
+    @staticmethod
+    def _session_title(session: dict[str, Any]) -> str:
+        if session.get("title"):
+            return str(session["title"])
+        return "空白会话" if session.get("blank") else "未命名会话"
+
+    def _workspaces_reply(self, targets: dict[str, Any]) -> str:
+        workspaces = targets.get("workspaces", [])
+        lines = ["可用的 DSH 工作区（用 dsh:use <标题或路径> 切换）："]
+        for index, workspace in enumerate(workspaces, 1):
+            lines.append(f"{index}. {self._workspace_display(workspace)}")
+        return "\n".join(lines)
+
+    def _status_reply(self, target: ChatTarget) -> str:
+        if not target.is_dsh:
+            return "当前对话目标：独立 DeepSeek 对话（直接调用 DeepSeek API）。\n发送 dsh:workspaces 查看 DSH 工作区；dsh:help 查看全部控制命令。"
+        client = self._client()
+        try:
+            targets = client.list_targets()
+        finally:
+            client.close()
+        workspace = self._resolve_current_workspace(targets, target)
+        if workspace is None:
+            return f"当前保存的目标工作区已不存在：{target.workspace_path}\n请用 dsh:use 重新选择。"
+        auto = target.session_id == "auto"
+        sid = workspace.get("activeSessionId") if auto else target.session_id
+        session = next((s for s in workspace.get("sessions", []) if s.get("sessionId") == sid), None)
+        lines = [
+            "当前对话目标：DSH 工作区 Session",
+            f"工作区：{workspace.get('title')} — {workspace.get('path')}",
+            f"Session：{'自动跟随最后活跃' if auto else '固定'}",
+        ]
+        if session:
+            lines.append(f"实际目标：{self._session_title(session)} [{str(sid).removeprefix('session-')[:8]}]" + (" · 运行中" if session.get("running") else ""))
+        else:
+            lines.append("实际目标：暂无可用 Session（可先 dsh:sessions 查看）")
+        lines.append("发送 dsh:sessions 可切换或固定；dsh:auto 恢复自动跟随；dsh:off 回到独立 DeepSeek。")
+        return "\n".join(lines)
+
+    def _sessions_reply(self, targets: dict[str, Any], workspace: dict[str, Any], target: ChatTarget) -> str:
+        lines = [f"工作区 {workspace.get('title')} 的 Session（dsh:session <短ID或完整ID> 固定）："]
+        active = workspace.get("activeSessionId")
+        lines.append("[auto] 自动 · 最后一个活跃 Session" + (f"（当前：{str(active).removeprefix('session-')[:8]}）" if active else "（当前无可用）"))
+        sessions = [s for s in workspace.get("sessions", []) if not s.get("archived")]
+        sessions.sort(key=lambda s: s.get("updatedAt") or 0, reverse=True)
+        if not sessions:
+            lines.append("（该工作区还没有 Session）")
+        for session in sessions[:20]:
+            sid = str(session.get("sessionId") or "")
+            short = sid.removeprefix("session-")[:8]
+            marks = []
+            if session.get("running"):
+                marks.append("运行中")
+            if session.get("blank"):
+                marks.append("空白")
+            if target.is_dsh and target.session_id == sid:
+                marks.append("已固定")
+            elif target.session_id == "auto" and sid == active:
+                marks.append("自动目标")
+            suffix = " · " + " / ".join(marks) if marks else ""
+            lines.append(f"[{short}] {self._session_title(session)}{suffix}")
+        if len(sessions) > 20:
+            lines.append(f"……共 {len(sessions)} 条，仅显示最近 20 条。")
+        return "\n".join(lines)
+
+    def _help_text(self) -> str:
+        return "\n".join([
+            "dsh: 控制命令（不会发送给模型）",
+            "dsh:status — 查看当前后端、工作区与目标 Session",
+            "dsh:workspaces — 列出 DSH 工作区",
+            "dsh:use <标题或路径> — 切换工作区，Session 重置为自动最后活跃",
+            "dsh:sessions — 列出当前工作区的 Session",
+            "dsh:session <短ID或完整ID> — 固定到某条 Session",
+            "dsh:auto — 恢复自动跟随最后活跃 Session",
+            "dsh:off — 回到独立 DeepSeek 对话",
+            "dsh:help — 显示本帮助",
+            "普通消息不加前缀，直接进入当前对话目标。",
+        ])
+
+    def handle(self, text: str) -> CommandResult | None:
+        stripped = text.strip()
+        if not self.handles(stripped):
+            return None
+        body = stripped[len(self.PREFIX):].strip()
+        if not body:
+            return CommandResult(self._help_text())
+        parts = body.split(maxsplit=1)
+        command = parts[0].lower()
+        argument = parts[1].strip() if len(parts) > 1 else ""
+        target = load_chat_target(self.config.root)
+        if command in {"help", "?"}:
+            return CommandResult(self._help_text())
+        if command == "status":
+            try:
+                return CommandResult(self._status_reply(target))
+            except DshAdapterError as exc:
+                return CommandResult(f"无法读取 DSH 状态：{exc}")
+        if command == "off":
+            save_chat_target(self.config.root, ChatTarget())
+            return CommandResult("已切回独立 DeepSeek 对话。DSH Session 及其历史未被修改。", True)
+        if command in {"workspaces", "workspace"}:
+            client = self._client()
+            try:
+                targets = client.list_targets()
+            except DshAdapterError as exc:
+                return CommandResult(f"无法读取 DSH 工作区：{exc}")
+            finally:
+                client.close()
+            return CommandResult(self._workspaces_reply(targets))
+        if command == "use":
+            if not argument:
+                return CommandResult("用法：dsh:use <工作区标题或路径>。可先发送 dsh:workspaces 查看。")
+            client = self._client()
+            try:
+                targets = client.list_targets()
+            except DshAdapterError as exc:
+                return CommandResult(f"无法读取 DSH 工作区：{exc}")
+            finally:
+                client.close()
+            workspaces = targets.get("workspaces", [])
+            matches, _kind = self._match_workspace(workspaces, argument)
+            if not matches:
+                return CommandResult(f"没有找到匹配“{argument}”的工作区。发送 dsh:workspaces 查看完整列表。")
+            if len(matches) > 1:
+                names = "\n".join(f"- {w.get('title')} — {w.get('path')}" for w in matches[:8])
+                return CommandResult(f"“{argument}”匹配多个工作区，请用更完整的标题或路径：\n{names}")
+            workspace = matches[0]
+            new_target = ChatTarget(
+                backend="dsh_session",
+                workspace_path=str(workspace.get("path") or ""),
+                workspace_id=str(workspace.get("workspaceId") or ""),
+                session_id="auto",
+            )
+            save_chat_target(self.config.root, new_target)
+            return CommandResult(
+                f"已切换到 DSH 工作区：{workspace.get('title')} — {workspace.get('path')}\n"
+                "Session 模式：自动跟随最后一个活跃的非空未归档 Session。\n"
+                "现在可以直接发普通消息；回复仍带 deepseek-harness-work: 前缀。",
+                True,
+            )
+        if command == "sessions":
+            client = self._client()
+            try:
+                targets = client.list_targets()
+            except DshAdapterError as exc:
+                return CommandResult(f"无法读取 DSH Session：{exc}")
+            finally:
+                client.close()
+            workspace = None
+            if argument:
+                matches, _kind = self._match_workspace(targets.get("workspaces", []), argument)
+                if len(matches) != 1:
+                    return CommandResult(f"无法唯一确定工作区“{argument}”。请用更完整的标题或路径。")
+                workspace = matches[0]
+            elif target.is_dsh:
+                workspace = self._resolve_current_workspace(targets, target)
+            if workspace is None:
+                return CommandResult("尚未选择工作区。请先 dsh:use <工作区>，或发送 dsh:sessions <工作区>。")
+            return CommandResult(self._sessions_reply(targets, workspace, target))
+        if command in {"session", "auto"}:
+            if not target.is_dsh:
+                return CommandResult("当前是独立 DeepSeek 对话。请先用 dsh:use <工作区> 选择 DSH 工作区。")
+            wanted = "auto" if command == "auto" else argument.strip().strip("`\"'")
+            if not wanted:
+                return CommandResult("用法：dsh:session <短ID或完整ID>，或 dsh:auto。")
+            client = self._client()
+            try:
+                targets = client.list_targets()
+            except DshAdapterError as exc:
+                return CommandResult(f"无法读取 DSH Session：{exc}")
+            finally:
+                client.close()
+            workspace = self._resolve_current_workspace(targets, target)
+            if workspace is None:
+                return CommandResult("当前保存的工作区已不存在，请用 dsh:use 重新选择。")
+            sessions = [s for s in workspace.get("sessions", []) if not s.get("archived")]
+            if wanted == "auto":
+                selected_id = "auto"
+                message = f"已恢复自动跟随：每次选择工作区 {workspace.get('title')} 中最近更新的非空未归档 Session。"
+            else:
+                low = wanted.lower()
+                exact = [s for s in sessions if str(s.get("sessionId", "")).lower() == low]
+                matches = exact or [s for s in sessions if str(s.get("sessionId", "")).lower().removeprefix("session-").startswith(low)]
+                if not matches:
+                    return CommandResult(f"当前工作区没有 ID 以“{wanted}”开头的未归档 Session。发送 dsh:sessions 查看。")
+                if len(matches) > 1:
+                    listing = "\n".join(f"[{str(s.get('sessionId')).removeprefix('session-')[:8]}] {self._session_title(s)}" for s in matches[:8])
+                    return CommandResult(f"短 ID“{wanted}”匹配多条 Session，请提供更长 ID：\n{listing}")
+                session = matches[0]
+                selected_id = str(session["sessionId"])
+                message = f"已固定到 Session：{self._session_title(session)} [{selected_id.removeprefix('session-')[:8]}]。\n之后的普通消息都会进入这条会话。"
+            save_chat_target(self.config.root, ChatTarget(
+                backend="dsh_session",
+                workspace_path=target.workspace_path,
+                workspace_id=target.workspace_id,
+                session_id=selected_id,
+            ))
+            return CommandResult(message, True)
+        return CommandResult(f"未知控制命令 dsh:{command}。\n\n{self._help_text()}")
+
+
 def create_chat_backend(config: Config, target: ChatTarget | None = None) -> tuple[Any, ChatTarget]:
     resolved = target or load_chat_target(config.root)
     if resolved.is_dsh:

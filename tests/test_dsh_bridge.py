@@ -8,14 +8,22 @@ from signal_deepseek.bridge import Bridge
 from signal_deepseek.deepseek import DeepSeekClient
 from signal_deepseek.dsh_bridge import (
     ChatTarget,
+    CommandResult,
     DshAdapterError,
+    DshCommandProcessor,
     DshSessionChat,
     create_chat_backend,
     load_chat_target,
     save_chat_target,
 )
 from signal_deepseek.store import Store
-from tests.conftest import FakeDeepSeek, FakeSignal, make_config, receive_event
+from tests.conftest import (
+    FakeDeepSeek,
+    FakeSignal,
+    make_config,
+    receive_event,
+    self_chat_event,
+)
 
 
 def test_chat_target_defaults_to_independent_deepseek_and_roundtrips(tmp_path: Path) -> None:
@@ -102,3 +110,107 @@ def test_dsh_backend_does_not_duplicate_history_in_bridge_sqlite(tmp_path: Path)
         assert store.count_history() == 0
         assert store.processed_count() == 2
         assert [item["text"] for item in signal.sent] == ["答一", "答二"]
+
+
+def _targets() -> dict:
+    return {
+        "ok": True,
+        "workspaces": [
+            {
+                "workspaceId": "ws-a", "title": "alpha-project", "path": r"D:\work\alpha-project",
+                "activeSessionId": "session-aaaa1111-0000",
+                "sessions": [
+                    {"sessionId": "session-aaaa1111-0000", "title": "修复登录测试", "updatedAt": 20, "running": False, "blank": False, "archived": False},
+                    {"sessionId": "session-aaaa2222-0000", "title": "旧任务", "updatedAt": 10, "running": False, "blank": False, "archived": False},
+                    {"sessionId": "session-aaaa3333-0000", "title": "已归档", "updatedAt": 30, "running": False, "blank": False, "archived": True},
+                ],
+            },
+            {
+                "workspaceId": "ws-b", "title": "beta", "path": r"E:\beta",
+                "activeSessionId": None,
+                "sessions": [{"sessionId": "session-bbbb1111-0000", "title": "另一个项目", "updatedAt": 5, "running": True, "blank": False, "archived": False}],
+            },
+        ],
+    }
+
+
+class _FakeAdapter:
+    def __init__(self, targets: dict | None = None) -> None:
+        self.targets = targets or _targets()
+        self.closed = False
+
+    def list_targets(self) -> dict:
+        return self.targets
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _processor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[DshCommandProcessor, _FakeAdapter]:
+    config = make_config(tmp_path)
+    processor = DshCommandProcessor(config)
+    adapter = _FakeAdapter()
+    monkeypatch.setattr(processor, "_client", lambda: adapter)
+    return processor, adapter
+
+
+def test_dsh_commands_use_dsh_colon_prefix_and_ignore_normal_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    processor, _ = _processor(tmp_path, monkeypatch)
+    assert processor.handles("dsh:status") and processor.handles("DSH:status")
+    assert not processor.handles("请问 dsh:status 怎么用")
+    assert processor.handle("普通问题") is None
+    assert "dsh:status" in processor.handle("dsh:help").reply
+    assert "未知控制命令" in processor.handle("dsh:mystery").reply
+    assert "独立 DeepSeek" in processor.handle("dsh:status").reply
+
+
+def test_dsh_use_workspace_by_unique_title_or_path_and_full_listing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    processor, _ = _processor(tmp_path, monkeypatch)
+    listing = processor.handle("dsh:workspaces")
+    assert "alpha-project" in listing.reply and r"E:\beta" in listing.reply
+    result = processor.handle("dsh:use alpha-project")
+    assert result is not None and result.reload_backend
+    assert "已切换到 DSH 工作区" in result.reply and "自动跟随" in result.reply
+    saved = load_chat_target(tmp_path)
+    assert saved.is_dsh and saved.workspace_path == r"D:\work\alpha-project" and saved.session_id == "auto"
+    result2 = processor.handle(r"dsh:use E:\beta")
+    assert result2 is not None and result2.reload_backend
+    assert load_chat_target(tmp_path).workspace_path == r"E:\beta"
+    assert "没有找到" in processor.handle("dsh:use nonexistent-xyz").reply
+
+
+def test_dsh_sessions_status_pin_auto_and_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    processor, _ = _processor(tmp_path, monkeypatch)
+    processor.handle("dsh:use alpha-project")
+    status = processor.handle("dsh:status").reply
+    assert "自动跟随" in status and "修复登录测试" in status and "aaaa1111" in status
+    sessions = processor.handle("dsh:sessions").reply
+    assert "[aaaa1111]" in sessions and "旧任务" in sessions and "已归档" not in sessions and "[auto]" in sessions
+    pinned = processor.handle("dsh:session aaaa2222")
+    assert pinned is not None and pinned.reload_backend and "已固定到 Session" in pinned.reply
+    assert load_chat_target(tmp_path).session_id == "session-aaaa2222-0000"
+    auto = processor.handle("dsh:auto")
+    assert auto is not None and auto.reload_backend
+    assert load_chat_target(tmp_path).session_id == "auto"
+    off = processor.handle("dsh:off")
+    assert off is not None and off.reload_backend and "已切回独立 DeepSeek" in off.reply
+    assert load_chat_target(tmp_path) == ChatTarget()
+    assert "请先用 dsh:use" in processor.handle("dsh:session abc").reply
+
+
+def test_bridge_intercepts_dsh_command_without_calling_model_and_applies_backend(tmp_path: Path) -> None:
+    config = make_config(tmp_path, SIGNAL_SELF_CHAT_ENABLED="true")
+    model = FakeDeepSeek(["不应调用"])
+    signal = FakeSignal()
+    with Store(tmp_path / "bridge.sqlite3") as store:
+        bridge = Bridge(config, model, signal, store)
+        bridge.commands.handle = lambda _text: CommandResult("已切换到测试工作区", True)  # type: ignore[method-assign]
+        bridge.ensure_self_chat_since(now_ms=0)
+        reloads: list[bool] = []
+        bridge._reload_backend = lambda: reloads.append(True)  # type: ignore[method-assign]
+        result = bridge.handle_event(self_chat_event("dsh:use test", timestamp=99, received_timestamp=100))
+        assert result.outcome.value == "replied" and result.detail == "control command"
+        assert model.calls == []
+        assert reloads == [True]
+        assert signal.sent[0]["text"] == "deepseek-harness-work: 已切换到测试工作区"
+        assert store.count_history() == 0

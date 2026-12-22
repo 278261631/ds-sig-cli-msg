@@ -11,7 +11,7 @@
 ## 当前本机状态
 
 - 已安装并校验 `runtime/jre-25`（Temurin JRE 25.0.5.1+2）和 `runtime/signal-cli`（v0.14.11）。
-- 已创建 `.venv` 并安装 Python 依赖；**134 项自动化测试**与 Ruff 检查全部通过。
+- 已创建 `.venv` 并安装 Python 依赖；**138 项自动化测试**与 Ruff 检查全部通过。
 - 本机 `.env` 中已配置 DeepSeek API Key（不写入文档或日志），真实 `/models` 鉴权与 `deepseek-flash` 生成已成功。
 - 已用手机 Signal 扫码关联账号并把账号写入 `SIGNAL_ACCOUNT`；`.\run.ps1 doctor` 的全部必需项通过。
 - 已真实验证 Note to Self：先用 `send --self` 发送了不经过模型的 Signal 链路测试消息，再用 `ask --self` 由 DeepSeek 真实生成并通过 Signal 发送测试问候；两次命令均退出 0，signal-cli 报告发送成功。
@@ -69,6 +69,23 @@
 - **工作区**：当前 DSH 的工作区标题与路径。
 - **Session**：`自动 · 最后一个活跃 Session`，或工作区内具体某条 Session（标题、短 ID、运行状态；归档的不列出）。
 - **应用并重启**：选择保存到本机 `state/chat-target.json`（未提交）并自动重启助手。默认仍是独立 DeepSeek，直到在 UI 选择 DSH 目标。
+
+### 在 Note to Self 聊天里用 `dsh:` 指令切换
+
+除托盘 UI 外，也可以直接在 Note to Self 发送以下控制消息。它们由桥接层拦截，不会发送给模型，回复仍带 `deepseek-harness-work:` 前缀并显示在手机上。普通消息仍不需要任何前缀。
+
+| 手机发送 | 作用 |
+| --- | --- |
+| `dsh:status` | 查看当前是独立 DeepSeek 还是 DSH，以及工作区和实际目标 Session |
+| `dsh:workspaces` | 列出全部 DSH 工作区标题和路径 |
+| `dsh:use <标题或路径>` | 切换到唯一匹配的工作区，Session 重置为自动最后活跃；匹配多个会要求补充，不会猜 |
+| `dsh:sessions` / `dsh:sessions <工作区>` | 列出当前/指定工作区的未归档 Session（短 ID、标题、运行状态） |
+| `dsh:session <短ID或完整ID>` | 固定到某条具体 Session；短 ID 不唯一时会要求更长 ID |
+| `dsh:auto` | 恢复自动跟随当前工作区最近更新的非空未归档 Session |
+| `dsh:off` | 切回独立 DeepSeek 对话，不删除任何 DSH 会话 |
+| `dsh:help` / `dsh:` | 查看帮助 |
+
+切换会立即更新正在运行的桥接后端并保存 `state/chat-target.json`；托盘面板检测到文件变化后同步更新下拉选择。控制命令仅接受现有 Note to Self 所有者/白名单消息。DSH 模式下的 `dsh:use`、`dsh:session`、`dsh:auto`、`dsh:off` 是桥接控制命令，不是 DSH 会话自身的斜杠命令。
 
 DSH 模式链路：
 
@@ -370,4 +387,4 @@ logs/             signal-cli daemon 日志（忽略提交）
 .\scripts\test.ps1
 ```
 
-自动化测试不访问真实 DeepSeek、不发送真实 Signal 消息，共 134 项。在原有配置、DeepSeek、Signal、self-chat、分段与去重测试之外，新增 DSH 目标持久化/后端选择、DSH 非 OK 结果处理、DSH 模式不重复写历史，以及托盘图标、状态徽标、单实例、服务生命周期、自动重试等 GUI 测试。另已真实验证：DSH 适配器列出当前工作区及 Session；在独立新建的测试 Session 中提交提示词并提取最终回答 `DSH_SIGNAL_ADAPTER_OK`；Python 后端在同一 Session 第二轮回忆出第一轮内容；托盘 UI 显示适配器已连接和工作区/Session 选择控件。独立机器人模式仍需第二账号真实联调。
+自动化测试不访问真实 DeepSeek、不发送真实 Signal 消息，共 138 项。新增 DSH 目标持久化、后端选择、非 OK 结果、DSH 模式不重复写历史，以及 `dsh:` 控制命令解析/工作区与 Session 匹配/切换持久化/桥接拦截不调用模型等测试。另已对真实 DSH 适配器验证 `dsh:status`、`dsh:workspaces`、`dsh:use`、`dsh:sessions`、`dsh:session <短ID>`、`dsh:auto`、`dsh:off`；并在新建测试 Session 中完成两轮真实 DSH 对话。独立机器人模式仍需第二账号真实联调。

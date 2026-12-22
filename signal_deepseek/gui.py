@@ -238,6 +238,7 @@ class AssistantApp:
         self._latest = ServiceSnapshot(ServiceState.STOPPED, "助手已停止", time.time())
         self._display_config: Config | None = None
         self._chat_target = load_chat_target(self.root_dir)
+        self._target_file_mtime = self._read_target_mtime()
         self._targets: dict[str, Any] | None = None
         self._targets_loading = False
         self._targets_error = ""
@@ -459,6 +460,25 @@ class AssistantApp:
             )
 
     # --------------------------------------------------------- target selection
+    def _read_target_mtime(self) -> int | None:
+        try:
+            return (self.root_dir / "state" / "chat-target.json").stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def _sync_target_from_file(self) -> None:
+        mtime = self._read_target_mtime()
+        if mtime == self._target_file_mtime:
+            return
+        self._target_file_mtime = mtime
+        target = load_chat_target(self.root_dir)
+        if target == self._chat_target:
+            return
+        self._chat_target = target
+        logger.info("检测到对话目标已由聊天命令切换：%s", target.label)
+        if self._targets is not None:
+            self._targets_loaded(self._targets)
+
     def _target_combo(
         self, parent: tk.Misc, row: int, caption: str, variable: tk.StringVar,
         values: list[str], handler: Callable[[], None],
@@ -605,6 +625,7 @@ class AssistantApp:
             )
         try:
             save_chat_target(self.root_dir, target)
+            self._target_file_mtime = self._read_target_mtime()
         except OSError as exc:
             self.target_hint.configure(text=f"保存对话目标失败：{exc}", fg=RED)
             return
@@ -829,6 +850,10 @@ class AssistantApp:
     def _refresh(self) -> None:
         if self._quitting:
             return
+        try:
+            self._sync_target_from_file()
+        except Exception:
+            logger.exception("同步对话目标失败。")
         if (
             self._retry_eligible
             and self._latest.state is ServiceState.ERROR
@@ -852,6 +877,12 @@ class AssistantApp:
     def _render(self, *, force: bool = False) -> None:
         snapshot = self._latest
         state = snapshot.state
+        display_detail = snapshot.detail
+        if state is ServiceState.RUNNING and self._display_config is not None and self._display_config.signal_self_chat_enabled:
+            if self._chat_target.is_dsh:
+                display_detail = f"Note to Self → {self._chat_target.label}"
+            else:
+                display_detail = f"Note to Self 全部接管 · 前缀 {self._display_config.signal_self_chat_prefix}"
         label = STATE_LABELS.get(state, "未知")
         color = STATE_COLORS.get(state, MUTED)
         header_color = {
@@ -861,14 +892,14 @@ class AssistantApp:
             ServiceState.ERROR: "#991B1B",
         }.get(state, "#334155")
 
-        if force or self._rendered_state is not state or self._rendered_detail != snapshot.detail:
+        if force or self._rendered_state is not state or self._rendered_detail != display_detail:
             self.status_title.configure(text=label, fg=color if state is not ServiceState.STOPPED else TEXT)
-            self.status_detail.configure(text=snapshot.detail or " ")
+            self.status_detail.configure(text=display_detail or " ")
             for canvas_id in self._dot_ids:
                 self.status_dot.itemconfigure(canvas_id, fill=color)
             self.header_status.configure(text=label, bg=header_color)
             self._rendered_state = state
-            self._rendered_detail = snapshot.detail
+            self._rendered_detail = display_detail
             try:
                 # pystray's property is ``icon``; setting an arbitrary
                 # ``image`` attribute would leave the tray badge stuck on its

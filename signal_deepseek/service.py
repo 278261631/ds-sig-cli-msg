@@ -106,6 +106,7 @@ class BridgeService:
         daemon: ManagedSignalDaemon | None = None
         rpc: SignalRpcClient | None = None
         deepseek: Any = None
+        bridge: Any = None
         stream: SignalEventStream | None = None
         final_state = ServiceState.STOPPED
         final_detail = "助手已停止"
@@ -184,10 +185,13 @@ class BridgeService:
                 logger.exception("助手服务发生未预期错误。")
         finally:
             self.stop_event.set()
+            backend_closer = getattr(bridge, "close", None) if bridge is not None else None
+            if not callable(backend_closer) and deepseek is not None:
+                backend_closer = getattr(deepseek, "close", None)
             for closer in (
                 stream.close if stream is not None else None,
                 rpc.close if rpc is not None else None,
-                deepseek.close if deepseek is not None else None,
+                backend_closer,
                 daemon.stop if daemon is not None else None,
                 store.close if store is not None else None,
             ):
