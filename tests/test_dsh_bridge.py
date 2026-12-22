@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import time
 from pathlib import Path
 
 import pytest
@@ -204,7 +206,7 @@ def test_bridge_intercepts_dsh_command_without_calling_model_and_applies_backend
     signal = FakeSignal()
     with Store(tmp_path / "bridge.sqlite3") as store:
         bridge = Bridge(config, model, signal, store)
-        bridge.commands.handle = lambda _text: CommandResult("已切换到测试工作区", True)  # type: ignore[method-assign]
+        bridge.commands.handle = lambda _text, _cid="": CommandResult("已切换到测试工作区", True)  # type: ignore[method-assign]
         bridge.ensure_self_chat_since(now_ms=0)
         reloads: list[bool] = []
         bridge._reload_backend = lambda: reloads.append(True)  # type: ignore[method-assign]
@@ -214,3 +216,83 @@ def test_bridge_intercepts_dsh_command_without_calling_model_and_applies_backend
         assert reloads == [True]
         assert signal.sent[0]["text"] == "deepseek-harness-work: 已切换到测试工作区"
         assert store.count_history() == 0
+
+
+def _menu_processor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[DshCommandProcessor, _FakeAdapter, Store]:
+    config = make_config(tmp_path)
+    store = Store(tmp_path / "bridge.sqlite3")
+    processor = DshCommandProcessor(config, store)
+    adapter = _FakeAdapter()
+    monkeypatch.setattr(processor, "_client", lambda: adapter)
+    return processor, adapter, store
+
+
+def test_plain_dsh_opens_numbered_menu_and_numbers_choose_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    processor, _adapter, store = _menu_processor(tmp_path, monkeypatch)
+    cid = "self-chat|me"
+    assert processor.handles("dsh", cid)
+    menu = processor.handle("dsh", cid)
+    assert menu is not None and "请直接回复序号" in menu.reply
+    for line in ("1. 查看当前目标", "2. 切换工作区", "3. 选择并固定", "4. 恢复自动跟随", "5. 切回独立", "0. 退出菜单"):
+        assert line in menu.reply
+    # Outside an active menu a bare number is ordinary model input.
+    assert processor.handle("1", cid) is not None  # active: option 1 status
+    assert processor.handle("1", cid) is None      # menu cleared: no interception
+    assert not processor.handles("2", cid)
+    processor.handle("dsh", cid)
+    picker = processor.handle("2", cid)
+    assert picker is not None and "选择要切换到的 DSH 工作区" in picker.reply
+    assert "1. alpha-project" in picker.reply and "2. beta" in picker.reply and "0. 取消" in picker.reply
+    result = processor.handle("1", cid)
+    assert result is not None and result.reload_backend and "已切换到 DSH 工作区" in result.reply
+    saved = load_chat_target(tmp_path)
+    assert saved.workspace_path == r"D:\work\alpha-project" and saved.session_id == "auto"
+    assert processor.handle("1", cid) is None
+    store.close()
+
+
+def test_menu_option_three_picks_workspace_then_fixed_session_and_auto_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    processor, _adapter, store = _menu_processor(tmp_path, monkeypatch)
+    cid = "self-chat|me"
+    processor.handle("dsh", cid)
+    first = processor.handle("3", cid)
+    assert first is not None and "先选择 Session 所属的 DSH 工作区" in first.reply
+    sessions = processor.handle("1", cid)
+    assert sessions is not None and "请回复要固定的 Session 序号" in sessions.reply
+    assert "1. 修复登录测试 [aaaa1111]" in sessions.reply and "2. 旧任务 [aaaa2222]" in sessions.reply
+    assert "已归档" not in sessions.reply and "运行中" not in sessions.reply
+    pinned = processor.handle("2", cid)
+    assert pinned is not None and pinned.reload_backend and "已固定 Session：旧任务" in pinned.reply
+    saved = load_chat_target(tmp_path)
+    assert saved.workspace_path == r"D:\work\alpha-project" and saved.session_id == "session-aaaa2222-0000"
+    # Reopen the menu: option 4 restores automatic following.
+    processor.handle("dsh", cid)
+    auto = processor.handle("4", cid)
+    assert auto is not None and auto.reload_backend and load_chat_target(tmp_path).session_id == "auto"
+    processor.handle("dsh", cid)
+    off = processor.handle("5", cid)
+    assert off is not None and off.reload_backend and load_chat_target(tmp_path) == ChatTarget()
+    store.close()
+
+
+def test_menu_invalid_zero_cancel_non_numeric_and_expiry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    processor, _adapter, store = _menu_processor(tmp_path, monkeypatch)
+    cid = "self-chat|me"
+    processor.handle("dsh", cid)
+    invalid = processor.handle("99", cid)
+    assert invalid is not None and "没有这个选项" in invalid.reply and "DSH 对话控制台" in invalid.reply
+    # Still active after an invalid choice; 0 exits.
+    exited = processor.handle("0", cid)
+    assert exited is not None and "已退出" in exited.reply
+    assert processor.handle("1", cid) is None
+    # A non-numeric message cancels the menu and falls through as ordinary input.
+    processor.handle("dsh", cid)
+    assert processor.handle("今天天气怎么样", cid) is None
+    assert processor.handle("1", cid) is None
+    # Expired state is cleared and numeric text is no longer intercepted.
+    processor.handle("dsh", cid)
+    key = "dsh_menu|" + cid
+    store.set_meta(key, json.dumps({"state": "main", "payload": {}, "expires_at": time.time() - 1}))
+    assert processor.handle("1", cid) is None
+    assert store.get_meta(key) == ""
+    store.close()

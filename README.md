@@ -11,7 +11,7 @@
 ## 当前本机状态
 
 - 已安装并校验 `runtime/jre-25`（Temurin JRE 25.0.5.1+2）和 `runtime/signal-cli`（v0.14.11）。
-- 已创建 `.venv` 并安装 Python 依赖；**138 项自动化测试**与 Ruff 检查全部通过。
+- 已创建 `.venv` 并安装 Python 依赖；**141 项自动化测试**与 Ruff 检查全部通过。
 - 本机 `.env` 中已配置 DeepSeek API Key（不写入文档或日志），真实 `/models` 鉴权与 `deepseek-flash` 生成已成功。
 - 已用手机 Signal 扫码关联账号并把账号写入 `SIGNAL_ACCOUNT`；`.\run.ps1 doctor` 的全部必需项通过。
 - 已真实验证 Note to Self：先用 `send --self` 发送了不经过模型的 Signal 链路测试消息，再用 `ask --self` 由 DeepSeek 真实生成并通过 Signal 发送测试问候；两次命令均退出 0，signal-cli 报告发送成功。
@@ -70,22 +70,30 @@
 - **Session**：`自动 · 最后一个活跃 Session`，或工作区内具体某条 Session（标题、短 ID、运行状态；归档的不列出）。
 - **应用并重启**：选择保存到本机 `state/chat-target.json`（未提交）并自动重启助手。默认仍是独立 DeepSeek，直到在 UI 选择 DSH 目标。
 
-### 在 Note to Self 聊天里用 `dsh:` 指令切换
+### 在 Note to Self 里发送 `dsh`，回复序号选择
 
-除托盘 UI 外，也可以直接在 Note to Self 发送以下控制消息。它们由桥接层拦截，不会发送给模型，回复仍带 `deepseek-harness-work:` 前缀并显示在手机上。普通消息仍不需要任何前缀。
+只要发送 **`dsh`**（不带斜杠、不需要记其它命令），手机会收到编号菜单。之后**只回复数字**即可，仍带 `deepseek-harness-work:` 前缀。菜单由桥接层拦截，不会发送给模型；普通提问照常不需要前缀。
 
-| 手机发送 | 作用 |
-| --- | --- |
-| `dsh:status` | 查看当前是独立 DeepSeek 还是 DSH，以及工作区和实际目标 Session |
-| `dsh:workspaces` | 列出全部 DSH 工作区标题和路径 |
-| `dsh:use <标题或路径>` | 切换到唯一匹配的工作区，Session 重置为自动最后活跃；匹配多个会要求补充，不会猜 |
-| `dsh:sessions` / `dsh:sessions <工作区>` | 列出当前/指定工作区的未归档 Session（短 ID、标题、运行状态） |
-| `dsh:session <短ID或完整ID>` | 固定到某条具体 Session；短 ID 不唯一时会要求更长 ID |
-| `dsh:auto` | 恢复自动跟随当前工作区最近更新的非空未归档 Session |
-| `dsh:off` | 切回独立 DeepSeek 对话，不删除任何 DSH 会话 |
-| `dsh:help` / `dsh:` | 查看帮助 |
+```text
+你：dsh
+助手：
+  DSH 对话控制台（请直接回复序号选择）
+  当前对话目标：独立 DeepSeek 对话
+  1. 查看当前目标和实际 Session
+  2. 切换工作区（会恢复自动跟随最后活跃 Session）
+  3. 选择并固定一条具体 Session
+  4. 恢复自动跟随最后活跃 Session
+  5. 切回独立 DeepSeek 对话
+  0. 退出菜单，继续正常聊天
+```
 
-切换会立即更新正在运行的桥接后端并保存 `state/chat-target.json`；托盘面板检测到文件变化后同步更新下拉选择。控制命令仅接受现有 Note to Self 所有者/白名单消息。DSH 模式下的 `dsh:use`、`dsh:session`、`dsh:auto`、`dsh:off` 是桥接控制命令，不是 DSH 会话自身的斜杠命令。
+- 回复 `2`：列出工作区编号；回复对应序号即切换工作区并把 Session 设为自动最后活跃，然后退出菜单。回复 `0` 取消。
+- 回复 `3`：如果当前是独立模式，先列出工作区；选好工作区后列出该工作区未归档 Session 的序号（标题、短 ID、运行中/空白）。回复序号即固定该 Session；回复 `0` 取消。若当前已在 DSH 工作区，直接列当前工作区的 Session。
+- 回复 `1` 查看实际目标；回复 `4` 恢复自动跟随；回复 `5` 切回独立 DeepSeek；回复 `0` 退出。无效序号会留在当前菜单并提示范围。
+- 菜单状态按对话保存在 SQLite `meta`，重启后仍有效；默认 **5 分钟**过期。过期后发送数字不会触发控制，会按普通消息处理。
+- 只有活动菜单等待选择时才拦截数字；平时发送“1”“2”等仍正常送给模型。若菜单等待时发送非数字文本，会取消菜单并把该文本按普通消息处理。
+- 切换立即更新正在运行的后端并保存 `state/chat-target.json`，托盘面板检测到变化后同步刷新选择。仅接受现有 Note to Self 所有者/白名单用户。
+- 之前的高级快捷命令（`dsh:status`、`dsh:workspaces`、`dsh:use ...`、`dsh:sessions`、`dsh:session ...`、`dsh:auto`、`dsh:off`、`dsh:help`）保留兼容，但日常不必记；推荐只记 `dsh`。
 
 DSH 模式链路：
 
@@ -387,4 +395,4 @@ logs/             signal-cli daemon 日志（忽略提交）
 .\scripts\test.ps1
 ```
 
-自动化测试不访问真实 DeepSeek、不发送真实 Signal 消息，共 138 项。新增 DSH 目标持久化、后端选择、非 OK 结果、DSH 模式不重复写历史，以及 `dsh:` 控制命令解析/工作区与 Session 匹配/切换持久化/桥接拦截不调用模型等测试。另已对真实 DSH 适配器验证 `dsh:status`、`dsh:workspaces`、`dsh:use`、`dsh:sessions`、`dsh:session <短ID>`、`dsh:auto`、`dsh:off`；并在新建测试 Session 中完成两轮真实 DSH 对话。独立机器人模式仍需第二账号真实联调。
+自动化测试不访问真实 DeepSeek、不发送真实 Signal 消息，共 141 项。新增 `dsh` 编号菜单、数字选择工作区、选择并固定 Session、自动/独立切换、无效序号留在菜单、0 取消、普通数字不误拦截、菜单过期与持久化测试；高级 `dsh:` 命令兼容测试保留。另已对真实 DSH 适配器走通：`dsh` → `2` → 选工作区 → `dsh` → `3` → 按序号固定测试 Session → `4` 自动 → `5` 回到独立 DeepSeek。独立机器人模式仍需第二账号真实联调。

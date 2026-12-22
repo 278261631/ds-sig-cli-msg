@@ -229,7 +229,7 @@ class Bridge:
         self.store = store
         self.allowed = {normalize_identifier(item) for item in config.signal_allowed_senders}
         self.external_session = bool(getattr(deepseek, "uses_dsh_session", False))
-        self.commands = DshCommandProcessor(config)
+        self.commands = DshCommandProcessor(config, store)
 
     def close(self) -> None:
         closer = getattr(self.deepseek, "close", None)
@@ -337,8 +337,11 @@ class Bridge:
         # cannot send the same answer twice. A crash between here and send may
         # lose one reply; it will never spam the phone.
         self.store.mark_processed(message.dedupe_key)
-        if self.commands.handles(message.text):
-            result: CommandResult = self.commands.handle(message.text)
+        if self.commands.handles(message.text, message.conversation_id):
+            result: CommandResult | None = self.commands.handle(message.text, message.conversation_id)
+        else:
+            result = None
+        if result is not None:
             if result.reload_backend:
                 try:
                     self._reload_backend()

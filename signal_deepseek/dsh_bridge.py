@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -211,11 +212,46 @@ class DshCommandProcessor:
 
     PREFIX = "dsh:"
 
-    def __init__(self, config: Config):
-        self.config = config
+    MENU_TTL_SECONDS = 300
 
-    def handles(self, text: str) -> bool:
-        return text.strip().lower().startswith(self.PREFIX)
+    def __init__(self, config: Config, store: Any = None):
+        self.config = config
+        self.store = store
+
+    def handles(self, text: str, conversation_id: str = "") -> bool:
+        lowered = text.strip().lower()
+        if lowered == "dsh" or lowered.startswith(self.PREFIX):
+            return True
+        return bool(conversation_id and self._load_menu(conversation_id) is not None)
+
+    def _menu_key(self, conversation_id: str) -> str:
+        return "dsh_menu|" + conversation_id
+
+    def _clear_menu(self, conversation_id: str) -> None:
+        if self.store is not None and conversation_id:
+            self.store.set_meta(self._menu_key(conversation_id), "")
+
+    def _set_menu(self, conversation_id: str, state: str, payload: dict[str, Any]) -> None:
+        if self.store is None or not conversation_id:
+            return
+        value = json.dumps({"state": state, "payload": payload, "expires_at": time.time() + self.MENU_TTL_SECONDS}, ensure_ascii=False)
+        self.store.set_meta(self._menu_key(conversation_id), value)
+
+    def _load_menu(self, conversation_id: str) -> dict[str, Any] | None:
+        if self.store is None or not conversation_id:
+            return None
+        raw = self.store.get_meta(self._menu_key(conversation_id))
+        if not raw:
+            return None
+        try:
+            menu = json.loads(raw)
+        except (ValueError, TypeError):
+            self._clear_menu(conversation_id)
+            return None
+        if not isinstance(menu, dict) or menu.get("expires_at", 0) <= time.time():
+            self._clear_menu(conversation_id)
+            return None
+        return menu
 
     def _client(self) -> DshAdapterClient:
         return DshAdapterClient(self.config)
@@ -333,9 +369,181 @@ class DshCommandProcessor:
             "普通消息不加前缀，直接进入当前对话目标。",
         ])
 
-    def handle(self, text: str) -> CommandResult | None:
+    def _menu_text(self) -> str:
+        target = load_chat_target(self.config.root)
+        current = target.label if target.is_dsh else "独立 DeepSeek 对话"
+        return "\n".join([
+            "DSH 对话控制台（请直接回复序号选择）",
+            f"当前对话目标：{current}",
+            "",
+            "1. 查看当前目标和实际 Session",
+            "2. 切换工作区（会恢复自动跟随最后活跃 Session）",
+            "3. 选择并固定一条具体 Session",
+            "4. 恢复自动跟随最后活跃 Session",
+            "5. 切回独立 DeepSeek 对话",
+            "0. 退出菜单，继续正常聊天",
+            "",
+            "菜单 5 分钟内有效；回复 0 可随时退出。",
+        ])
+
+    def _workspace_picker_text(self, workspaces: list[dict[str, Any]], purpose: str) -> str:
+        title = "选择要切换到的 DSH 工作区" if purpose == "use" else "先选择 Session 所属的 DSH 工作区"
+        lines = [f"{title}（请回复序号）："]
+        for index, workspace in enumerate(workspaces, 1):
+            lines.append(f"{index}. {self._workspace_display(workspace)}")
+        lines.extend(["", "0. 取消并退出菜单"])
+        return "\n".join(lines)
+
+    def _session_picker_payload(self, workspace: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        sessions = [s for s in workspace.get("sessions", []) if not s.get("archived")]
+        sessions.sort(key=lambda s: s.get("updatedAt") or 0, reverse=True)
+        return (
+            {
+                "workspaceId": workspace.get("workspaceId"),
+                "title": workspace.get("title"),
+                "path": workspace.get("path"),
+            },
+            sessions[:20],
+        )
+
+    def _session_picker_text(self, workspace: dict[str, Any], sessions: list[dict[str, Any]]) -> str:
+        lines = [f"工作区 {workspace.get('title')}：请回复要固定的 Session 序号（最近的在前）："]
+        if not sessions:
+            lines.append("（这个工作区还没有可作为目标的 Session）")
+        for index, session in enumerate(sessions, 1):
+            short = str(session.get("sessionId") or "").removeprefix("session-")[:8]
+            marks = []
+            if session.get("running"):
+                marks.append("运行中")
+            if session.get("blank"):
+                marks.append("空白")
+            suffix = " · " + " / ".join(marks) if marks else ""
+            lines.append(f"{index}. {self._session_title(session)} [{short}]{suffix}")
+        lines.extend(["", "0. 取消并退出菜单"])
+        return "\n".join(lines)
+
+    def _start_workspace_picker(self, conversation_id: str, purpose: str) -> str:
+        client = self._client()
+        try:
+            targets = client.list_targets()
+        except DshAdapterError as exc:
+            self._clear_menu(conversation_id)
+            return f"无法读取 DSH 工作区：{exc}"
+        finally:
+            client.close()
+        workspaces = targets.get("workspaces", [])
+        if not workspaces:
+            self._clear_menu(conversation_id)
+            return "DSH 当前没有可用工作区。"
+        self._set_menu(conversation_id, "pick_workspace", {"purpose": purpose, "workspaces": workspaces})
+        return self._workspace_picker_text(workspaces, purpose)
+
+    def _start_session_picker(self, conversation_id: str, target: ChatTarget) -> str:
+        client = self._client()
+        try:
+            targets = client.list_targets()
+        except DshAdapterError as exc:
+            self._clear_menu(conversation_id)
+            return f"无法读取 DSH Session：{exc}"
+        finally:
+            client.close()
+        workspace = self._resolve_current_workspace(targets, target)
+        if workspace is None:
+            self._clear_menu(conversation_id)
+            return "当前保存的工作区已不存在。请发送 dsh 后选择 2 重新切换工作区。"
+        info, sessions = self._session_picker_payload(workspace)
+        self._set_menu(conversation_id, "pick_session", {"workspace": info, "sessions": sessions})
+        return self._session_picker_text(info, sessions)
+
+    def _handle_menu_number(self, choice: int, menu: dict[str, Any], conversation_id: str) -> CommandResult:
+        state = str(menu.get("state", "main"))
+        payload = menu.get("payload") if isinstance(menu.get("payload"), dict) else {}
+        if choice == 0:
+            self._clear_menu(conversation_id)
+            return CommandResult("已退出 DSH 控制菜单，继续正常聊天。")
+        if state == "main":
+            if choice == 1:
+                self._clear_menu(conversation_id)
+                return self.handle("dsh:status", conversation_id) or CommandResult(self._help_text())
+            if choice == 2:
+                return CommandResult(self._start_workspace_picker(conversation_id, "use"))
+            if choice == 3:
+                target = load_chat_target(self.config.root)
+                if target.is_dsh:
+                    return CommandResult(self._start_session_picker(conversation_id, target))
+                return CommandResult(self._start_workspace_picker(conversation_id, "session"))
+            if choice == 4:
+                self._clear_menu(conversation_id)
+                return self.handle("dsh:auto", conversation_id) or CommandResult(self._help_text())
+            if choice == 5:
+                self._clear_menu(conversation_id)
+                return self.handle("dsh:off", conversation_id) or CommandResult(self._help_text())
+            self._set_menu(conversation_id, state, payload)
+            return CommandResult("没有这个选项，请回复菜单中的序号（1–5），或回复 0 退出。\n\n" + self._menu_text())
+        if state == "pick_workspace":
+            workspaces = payload.get("workspaces", [])
+            purpose = str(payload.get("purpose", "use"))
+            if not 1 <= choice <= len(workspaces):
+                self._set_menu(conversation_id, state, payload)
+                return CommandResult(f"序号无效，请回复 1–{len(workspaces)}，或回复 0 退出。\n\n" + self._workspace_picker_text(workspaces, purpose))
+            workspace = workspaces[choice - 1]
+            if purpose == "use":
+                self._clear_menu(conversation_id)
+                new_target = ChatTarget(
+                    backend="dsh_session",
+                    workspace_path=str(workspace.get("path") or ""),
+                    workspace_id=str(workspace.get("workspaceId") or ""),
+                    session_id="auto",
+                )
+                save_chat_target(self.config.root, new_target)
+                return CommandResult(
+                    f"已切换到 DSH 工作区：{workspace.get('title')} — {workspace.get('path')}\n"
+                    "Session 模式：自动跟随最后一个活跃的非空未归档 Session。\n"
+                    "已退出菜单；现在直接发普通消息即可。",
+                    True,
+                )
+            info, sessions = self._session_picker_payload(workspace)
+            self._set_menu(conversation_id, "pick_session", {"workspace": info, "sessions": sessions})
+            return CommandResult(self._session_picker_text(info, sessions))
+        if state == "pick_session":
+            workspace = payload.get("workspace", {})
+            sessions = payload.get("sessions", [])
+            if not 1 <= choice <= len(sessions):
+                self._set_menu(conversation_id, state, payload)
+                return CommandResult(f"序号无效，请回复 1–{len(sessions) if sessions else 0}，或回复 0 退出。\n\n" + self._session_picker_text(workspace, sessions))
+            session = sessions[choice - 1]
+            sid = str(session.get("sessionId") or "")
+            self._clear_menu(conversation_id)
+            save_chat_target(self.config.root, ChatTarget(
+                backend="dsh_session",
+                workspace_path=str(workspace.get("path") or ""),
+                workspace_id=str(workspace.get("workspaceId") or ""),
+                session_id=sid,
+            ))
+            return CommandResult(
+                f"已切换到工作区：{workspace.get('title')} — {workspace.get('path')}\n"
+                f"已固定 Session：{self._session_title(session)} [{sid.removeprefix('session-')[:8]}]。\n"
+                "已退出菜单；之后普通消息都会进入这条会话。",
+                True,
+            )
+        self._clear_menu(conversation_id)
+        return CommandResult(self._help_text())
+
+    def handle(self, text: str, conversation_id: str = "") -> CommandResult | None:
         stripped = text.strip()
-        if not self.handles(stripped):
+        if conversation_id and self._load_menu(conversation_id) is not None and stripped.isdigit():
+            menu = self._load_menu(conversation_id)
+            if menu is not None:
+                return self._handle_menu_number(int(stripped), menu, conversation_id)
+        if stripped.lower() == "dsh":
+            if conversation_id:
+                self._set_menu(conversation_id, "main", {})
+            return CommandResult(self._menu_text())
+        if conversation_id and self._load_menu(conversation_id) is not None:
+            # Any non-numeric message cancels the pending menu. It is then handled
+            # normally (or as an explicit legacy dsh: shortcut below).
+            self._clear_menu(conversation_id)
+        if not stripped.lower().startswith(self.PREFIX):
             return None
         body = stripped[len(self.PREFIX):].strip()
         if not body:
