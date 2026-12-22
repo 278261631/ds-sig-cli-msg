@@ -98,7 +98,11 @@ def install_fakes(monkeypatch: Any) -> None:
     monkeypatch.setattr(service_module, "locate_runtime", lambda root: "fake-runtime")
     monkeypatch.setattr(service_module, "ManagedSignalDaemon", FakeDaemon)
     monkeypatch.setattr(service_module, "SignalRpcClient", FakeRpc)
-    monkeypatch.setattr(service_module, "DeepSeekClient", FakeDeepSeekClient)
+    monkeypatch.setattr(
+        service_module,
+        "create_chat_backend",
+        lambda config: (FakeDeepSeekClient(config), None),
+    )
     monkeypatch.setattr(service_module, "SignalEventStream", FakeStream)
     monkeypatch.setattr(service_module, "Bridge", FakeBridge)
 

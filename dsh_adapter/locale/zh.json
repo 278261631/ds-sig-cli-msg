@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Signal 桥接适配器",
+    "description": "仅本机回环访问的适配器，让 Signal 托盘选择 DSH 工作区与 Session、提交消息并取回最终回答。",
+    "detail": "docs/DETAIL.md"
+  }
+}

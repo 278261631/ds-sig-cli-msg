@@ -1,0 +1,19 @@
+{
+  "name": "@local/dsh-signal-bridge-adapter",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Loopback session-routing adapter for the Signal-DeepSeek tray bridge.",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.png"
+  },
+  "files": ["index.js", "cordis.patch.yml", "locale/*.json", "docs", "icon.png", "README.md"],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

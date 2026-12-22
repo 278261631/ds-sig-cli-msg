@@ -227,6 +227,7 @@ class Bridge:
         self.signal = signal
         self.store = store
         self.allowed = {normalize_identifier(item) for item in config.signal_allowed_senders}
+        self.external_session = bool(getattr(deepseek, "uses_dsh_session", False))
 
     def _is_self(self, message: IncomingMessage) -> bool:
         own_identifiers = {
@@ -320,8 +321,10 @@ class Bridge:
         # cannot send the same answer twice. A crash between here and send may
         # lose one reply; it will never spam the phone.
         self.store.mark_processed(message.dedupe_key)
-        history = self.store.recent_history(
-            message.conversation_id, self.config.signal_history_messages
+        history = (
+            []
+            if self.external_session
+            else self.store.recent_history(message.conversation_id, self.config.signal_history_messages)
         )
         logger.info(
             "处理%s消息：sender=%s chars=%d history=%d",
@@ -346,7 +349,9 @@ class Bridge:
             logger.error("通过 signal-cli 发送回复失败：%s", exc)
             return HandleResult(Outcome.FAILED, str(exc))
 
-        self.store.append_turn(message.conversation_id, message.text, answer)
+        if not self.external_session:
+            # DSH owns the full conversation; the bridge stores only routing/dedupe state.
+            self.store.append_turn(message.conversation_id, message.text, answer)
         logger.info(
             "已回复：sender=%s chars=%d chunks=%d",
             message.reply_to,

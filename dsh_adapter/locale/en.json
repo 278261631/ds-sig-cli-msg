@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Signal bridge adapter",
+    "description": "Loopback-only adapter that lets the local Signal tray select a DSH workspace and session, submit prompts, and return final answers.",
+    "detail": "docs/DETAIL.md"
+  }
+}

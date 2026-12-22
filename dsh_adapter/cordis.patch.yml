@@ -1,0 +1,7 @@
+- insert:
+    - id: signal-bridge-adapter
+      name: '@local/dsh-signal-bridge-adapter'
+      config:
+        host: 127.0.0.1
+        port: 18766
+        tokenFile: E:/github/single-cli-msg/state/dsh-adapter.token

@@ -14,6 +14,7 @@ import time
 import tkinter as tk
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from tkinter import ttk
 from typing import Any, Callable
 
 import pystray
@@ -21,6 +22,7 @@ from PIL import ImageTk
 
 from . import __version__
 from .config import Config
+from .dsh_bridge import ChatTarget, DshAdapterClient, load_chat_target, save_chat_target
 from .errors import BridgeError
 from .service import BridgeService, ServiceSnapshot, ServiceState
 from .ui_icon import ensure_app_assets, make_app_icon
@@ -235,6 +237,13 @@ class AssistantApp:
         self.service: BridgeService | None = None
         self._latest = ServiceSnapshot(ServiceState.STOPPED, "助手已停止", time.time())
         self._display_config: Config | None = None
+        self._chat_target = load_chat_target(self.root_dir)
+        self._targets: dict[str, Any] | None = None
+        self._targets_loading = False
+        self._targets_error = ""
+        self._workspaces: list[dict[str, Any]] = []
+        self._workspace_by_display: dict[str, dict[str, Any]] = {}
+        self._session_by_display: dict[str, str] = {}
         try:
             self._display_config = Config.load()
         except BridgeError as exc:
@@ -255,6 +264,7 @@ class AssistantApp:
         self._setup_tray()
         self._poll_job = self.root.after(80, self._poll_callbacks)
         self._refresh_job = self.root.after(100, self._refresh)
+        self.root.after(250, self._refresh_targets_async)
         if show_on_start:
             self.root.after(150, self.show_window)
         if auto_start:
@@ -266,7 +276,7 @@ class AssistantApp:
         self.root.withdraw()
         self.root.title("Signal × DeepSeek 助手")
         self.root.configure(bg=BG)
-        self.root.geometry("640x760+120+60")
+        self.root.geometry("680x990+100+16")
         self.root.resizable(False, False)
         try:
             self.root.iconbitmap(default=str(self._ico_path))
@@ -354,6 +364,38 @@ class AssistantApp:
             value.grid(row=index, column=1, sticky="e", padx=(0, 20), pady=(13 if index == 0 else 7, 13 if index == 3 else 7))
             self.detail_labels[key] = value
 
+        # ---- conversation target: independent DeepSeek or a live DSH workspace/session
+        target_card = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        target_card.pack(fill="x", padx=24, pady=(0, 12))
+        target_card.columnconfigure(1, weight=1)
+        tk.Label(target_card, text="对话目标", bg=CARD, fg=TEXT, font=(FONT, 10, "bold")).grid(
+            row=0, column=0, sticky="w", padx=(20, 16), pady=(12, 4)
+        )
+        self.target_hint = tk.Label(target_card, text="正在读取 DSH 工作区…", bg=CARD, fg=MUTED, font=(FONT, 8), anchor="w")
+        self.target_hint.grid(row=0, column=1, sticky="w", pady=(12, 4))
+        self.refresh_targets_button = FlatButton(target_card, "刷新列表", self._refresh_targets_async, style="ghost")
+        self.refresh_targets_button.configure(font=(FONT, 8, "bold"), padx=8, pady=2)
+        self.refresh_targets_button.grid(row=0, column=2, sticky="e", padx=(4, 14), pady=(8, 2))
+
+        self.backend_var = tk.StringVar(value="DSH 工作区会话" if self._chat_target.is_dsh else "独立 DeepSeek 对话")
+        self.workspace_var = tk.StringVar()
+        self.session_var = tk.StringVar()
+        self.backend_combo = self._target_combo(target_card, 1, "对话后端", self.backend_var, ["独立 DeepSeek 对话", "DSH 工作区会话"], self._on_backend_changed)
+        self.backend_combo.configure(state="readonly")
+        self.workspace_combo = self._target_combo(target_card, 2, "工作区", self.workspace_var, [], self._on_workspace_changed)
+        self.session_combo = self._target_combo(target_card, 3, "Session", self.session_var, [], self._on_session_changed)
+        self.workspace_combo.configure(state="disabled", foreground=MUTED)
+        self.session_combo.configure(state="disabled", foreground=MUTED)
+        target_footer = tk.Frame(target_card, bg=CARD)
+        target_footer.grid(row=4, column=0, columnspan=3, sticky="ew", padx=20, pady=(6, 12))
+        tk.Label(
+            target_footer, text="DSH：消息进入现有会话；自动 = 该工作区最近更新的非空 Session。",
+            bg=CARD, fg=MUTED, font=(FONT, 8), anchor="w", wraplength=470, justify="left",
+        ).pack(side="left")
+        self.apply_target_button = FlatButton(target_footer, "应用并重启", self._apply_chat_target, style="primary")
+        self.apply_target_button.configure(font=(FONT, 9, "bold"), padx=10, pady=4)
+        self.apply_target_button.pack(side="right")
+
         # ---- privacy reminder
         self.banner = tk.Frame(body, bg="#FFF7ED", highlightbackground="#FED7AA", highlightthickness=1)
         self.banner.pack(fill="x", padx=24, pady=(0, 12))
@@ -415,6 +457,162 @@ class AssistantApp:
                 text="只处理白名单内发件人的一对一文字消息；其他消息不会发送给 DeepSeek。",
                 bg="#EFF6FF", fg="#1E40AF",
             )
+
+    # --------------------------------------------------------- target selection
+    def _target_combo(
+        self, parent: tk.Misc, row: int, caption: str, variable: tk.StringVar,
+        values: list[str], handler: Callable[[], None],
+    ) -> ttk.Combobox:
+        tk.Label(parent, text=caption, bg=CARD, fg=MUTED, font=(FONT, 9)).grid(
+            row=row, column=0, sticky="w", padx=(20, 16), pady=4
+        )
+        combo = ttk.Combobox(parent, textvariable=variable, values=values, state="readonly", font=(FONT, 9))
+        combo.grid(row=row, column=1, columnspan=2, sticky="ew", padx=(0, 16), pady=4, ipady=2)
+        combo.bind("<<ComboboxSelected>>", lambda _event: handler())
+        return combo
+
+    def _dsh_client(self) -> DshAdapterClient:
+        config = self._display_config
+        if config is None:
+            config = Config.load()
+            self._display_config = config
+        return DshAdapterClient(config)
+
+    def _refresh_targets_async(self) -> None:
+        if self._targets_loading or self._quitting:
+            return
+        self._targets_loading = True
+        self._targets_error = ""
+        try:
+            self.target_hint.configure(text="正在读取 DSH 工作区…", fg=MUTED)
+        except (AttributeError, tk.TclError):
+            pass
+
+        def worker() -> None:
+            try:
+                client = self._dsh_client()
+                try:
+                    payload = client.list_targets()
+                finally:
+                    client.close()
+            except Exception as exc:
+                self._post(lambda error=exc: self._targets_failed(str(error)))
+            else:
+                self._post(lambda data=payload: self._targets_loaded(data))
+
+        threading.Thread(target=worker, name="dsh-targets", daemon=True).start()
+
+    def _targets_failed(self, message: str) -> None:
+        self._targets_loading = False
+        self._targets_error = message
+        self._targets = None
+        try:
+            self.target_hint.configure(text="DSH 适配器不可用，仍可使用独立 DeepSeek 对话。", fg=AMBER)
+        except (AttributeError, tk.TclError):
+            return
+        self._update_target_controls()
+
+    def _targets_loaded(self, payload: dict[str, Any]) -> None:
+        self._targets_loading = False
+        self._targets_error = ""
+        self._targets = payload
+        self._workspaces = list(payload.get("workspaces") or [])
+        self._workspace_by_display = {}
+        displays: list[str] = []
+        for workspace in self._workspaces:
+            name = str(workspace.get("title") or Path(str(workspace.get("path") or "")).name)
+            display = f"{name} — {workspace.get('path')}"
+            displays.append(display)
+            self._workspace_by_display[display] = workspace
+        self.workspace_combo.configure(values=displays)
+        selected_display = ""
+        if self._chat_target.is_dsh:
+            selected_display = next(
+                (d for d, w in self._workspace_by_display.items() if str(w.get("path", "")).lower() == self._chat_target.workspace_path.lower()),
+                "",
+            )
+        if not selected_display:
+            selected_display = next(
+                (d for d, w in self._workspace_by_display.items() if str(w.get("path", "")).lower() == str(self.root_dir).lower()),
+                displays[0] if displays else "",
+            )
+        self.workspace_var.set(selected_display)
+        self._populate_sessions(preferred_session=self._chat_target.session_id)
+        try:
+            self.target_hint.configure(text=f"DSH 适配器已连接 · {len(self._workspaces)} 个工作区", fg=GREEN)
+        except tk.TclError:
+            pass
+        self._update_target_controls()
+
+    def _populate_sessions(self, preferred_session: str = "auto") -> None:
+        workspace = self._workspace_by_display.get(self.workspace_var.get())
+        displays = ["自动 · 最后一个活跃 Session"]
+        self._session_by_display = {displays[0]: "auto"}
+        if workspace:
+            for session in workspace.get("sessions") or []:
+                if session.get("archived"):
+                    continue
+                sid = str(session.get("sessionId") or "")
+                if not sid:
+                    continue
+                title = str(session.get("title") or ("空白会话" if session.get("blank") else "未命名会话"))
+                suffix = " · 运行中" if session.get("running") else ""
+                short = sid.removeprefix("session-")[:8]
+                display = f"{title} · {short}{suffix}"
+                # Keep display keys unique even if two untitled sessions share a prefix.
+                while display in self._session_by_display:
+                    display += " "
+                displays.append(display)
+                self._session_by_display[display] = sid
+        self.session_combo.configure(values=displays)
+        if preferred_session != "auto" and preferred_session in self._session_by_display.values():
+            self.session_var.set(next(d for d, sid in self._session_by_display.items() if sid == preferred_session))
+        else:
+            self.session_var.set(displays[0])
+
+    def _update_target_controls(self) -> None:
+        dsh_selected = self.backend_var.get() == "DSH 工作区会话"
+        available = self._targets is not None and bool(self._workspaces)
+        self.workspace_combo.configure(state="readonly" if dsh_selected and available else "disabled")
+        self.session_combo.configure(state="readonly" if dsh_selected and available else "disabled")
+        self.refresh_targets_button.set_enabled(not self._targets_loading)
+
+    def _on_backend_changed(self) -> None:
+        if self.backend_var.get() == "DSH 工作区会话" and self._targets is None and not self._targets_loading:
+            self._refresh_targets_async()
+        self._update_target_controls()
+
+    def _on_workspace_changed(self) -> None:
+        self._populate_sessions(preferred_session="auto")
+        self._update_target_controls()
+
+    def _on_session_changed(self) -> None:
+        pass
+
+    def _apply_chat_target(self) -> None:
+        if self.backend_var.get() == "独立 DeepSeek 对话":
+            target = ChatTarget()
+        else:
+            workspace = self._workspace_by_display.get(self.workspace_var.get())
+            if workspace is None:
+                self.target_hint.configure(text="请先刷新列表并选择一个可用的 DSH 工作区。", fg=RED)
+                return
+            target = ChatTarget(
+                backend="dsh_session",
+                workspace_path=str(workspace.get("path") or ""),
+                workspace_id=str(workspace.get("workspaceId") or ""),
+                session_id=self._session_by_display.get(self.session_var.get(), "auto"),
+            )
+        try:
+            save_chat_target(self.root_dir, target)
+        except OSError as exc:
+            self.target_hint.configure(text=f"保存对话目标失败：{exc}", fg=RED)
+            return
+        self._chat_target = target
+        logger.info("对话目标已保存：%s", target.label)
+        self.target_hint.configure(text=f"已选择：{target.label}；正在应用…", fg=BLUE)
+        # Re-read the saved target and restart. If stopped/error, restart starts it.
+        self._restart_service()
 
     # -------------------------------------------------------------------- tray
     def _setup_tray(self) -> None:

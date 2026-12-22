@@ -90,6 +90,9 @@ class Config:
     signal_system_prompt: str
     signal_error_reply: str
     signal_send_error_replies: bool
+    dsh_adapter_url: str
+    dsh_adapter_token_file: Path
+    dsh_request_timeout_seconds: float
     state_db: Path
     log_level: str
 
@@ -137,6 +140,9 @@ class Config:
         base_url = get("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/")
         if not base_url.startswith(("https://", "http://")):
             raise ConfigError("DEEPSEEK_BASE_URL 必须是以 https:// 或 http:// 开头的地址")
+        dsh_adapter_url = get("DSH_ADAPTER_URL", "http://127.0.0.1:18766").rstrip("/")
+        if not dsh_adapter_url.startswith(("http://127.0.0.1:", "http://localhost:")):
+            raise ConfigError("DSH_ADAPTER_URL 必须是本机回环地址（127.0.0.1 或 localhost）。")
 
         allowed = tuple(
             normalize_identifier(item)
@@ -212,6 +218,14 @@ class Config:
             signal_error_reply=get("SIGNAL_ERROR_REPLY", DEFAULT_ERROR_REPLY),
             signal_send_error_replies=_bool(
                 get("SIGNAL_SEND_ERROR_REPLIES", "true"), "SIGNAL_SEND_ERROR_REPLIES"
+            ),
+            dsh_adapter_url=dsh_adapter_url,
+            dsh_adapter_token_file=path("DSH_ADAPTER_TOKEN_FILE", "state/dsh-adapter.token"),
+            dsh_request_timeout_seconds=_float(
+                get("DSH_REQUEST_TIMEOUT_SECONDS", "900"),
+                "DSH_REQUEST_TIMEOUT_SECONDS",
+                minimum=5,
+                maximum=3600,
             ),
             state_db=path("SIGNAL_STATE_DB", "state/bridge.sqlite3"),
             log_level=log_level,

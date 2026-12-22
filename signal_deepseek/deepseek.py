@@ -30,6 +30,8 @@ def build_messages(
 
 
 class DeepSeekClient:
+    uses_dsh_session = False
+
     def __init__(self, config: Config, session: requests.Session | None = None):
         self.config = config
         self._session = session or requests.Session()

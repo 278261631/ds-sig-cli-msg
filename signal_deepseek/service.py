@@ -8,10 +8,11 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any
 
 from .bridge import Bridge
 from .config import Config
-from .deepseek import DeepSeekClient
+from .dsh_bridge import create_chat_backend
 from .errors import BridgeError, SignalError
 from .runtime import Runtime, locate_runtime
 from .signal_cli import ManagedSignalDaemon, SignalEventStream, SignalRpcClient
@@ -104,7 +105,7 @@ class BridgeService:
         store: Store | None = None
         daemon: ManagedSignalDaemon | None = None
         rpc: SignalRpcClient | None = None
-        deepseek: DeepSeekClient | None = None
+        deepseek: Any = None
         stream: SignalEventStream | None = None
         final_state = ServiceState.STOPPED
         final_detail = "助手已停止"
@@ -114,7 +115,7 @@ class BridgeService:
             store = Store(self.config.state_db)
             daemon = ManagedSignalDaemon(runtime, self.config)
             rpc = SignalRpcClient(self.config.rpc_base_url)
-            deepseek = DeepSeekClient(self.config)
+            deepseek, _chat_target = create_chat_backend(self.config)
             stream = SignalEventStream(self.config.rpc_base_url, stop_event=self.stop_event)
             bridge = Bridge(self.config, deepseek, rpc, store)
             with self._lock:
@@ -128,10 +129,14 @@ class BridgeService:
 
             if self.config.signal_self_chat_enabled:
                 since = bridge.ensure_self_chat_since()
-                running_detail = f"Note to Self 全部接管 · 前缀 {self.config.signal_self_chat_prefix}"
+                if getattr(deepseek, "uses_dsh_session", False):
+                    running_detail = f"Note to Self → {deepseek.label}"
+                else:
+                    running_detail = f"Note to Self 全部接管 · 前缀 {self.config.signal_self_chat_prefix}"
                 logger.info(
-                    "Note to Self 全部接管模式已启动；回复前缀=%r；忽略启用前旧笔记"
-                    "（%s 之后才算新消息）；按 Ctrl+C 停止。",
+                    "Note to Self 全部接管模式已启动；对话目标=%s；回复前缀=%r；"
+                    "忽略启用前旧笔记（%s 之后才算新消息）；按 Ctrl+C 停止。",
+                    getattr(deepseek, "label", "独立 DeepSeek API 对话"),
                     self.config.signal_self_chat_prefix,
                     time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(since / 1000)),
                 )

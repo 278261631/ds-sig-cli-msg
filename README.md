@@ -11,7 +11,7 @@
 ## 当前本机状态
 
 - 已安装并校验 `runtime/jre-25`（Temurin JRE 25.0.5.1+2）和 `runtime/signal-cli`（v0.14.11）。
-- 已创建 `.venv` 并安装 Python 依赖；**130 项自动化测试**与 Ruff 检查全部通过。
+- 已创建 `.venv` 并安装 Python 依赖；**134 项自动化测试**与 Ruff 检查全部通过。
 - 本机 `.env` 中已配置 DeepSeek API Key（不写入文档或日志），真实 `/models` 鉴权与 `deepseek-flash` 生成已成功。
 - 已用手机 Signal 扫码关联账号并把账号写入 `SIGNAL_ACCOUNT`；`.\run.ps1 doctor` 的全部必需项通过。
 - 已真实验证 Note to Self：先用 `send --self` 发送了不经过模型的 Signal 链路测试消息，再用 `ask --self` 由 DeepSeek 真实生成并通过 Signal 发送测试问候；两次命令均退出 0，signal-cli 报告发送成功。
@@ -46,6 +46,7 @@
 
 - 查看服务状态/详情、工作模式、DeepSeek 模型、Signal 账号、机器人回复前缀。
 - 查看已处理消息数、对话历史条数（从 SQLite 读取）。
+- 在 **对话目标** 卡片选择“独立 DeepSeek 对话”或“DSH 工作区会话”，选择具体工作区和 Session；默认 Session 为“自动 · 最后一个活跃”。
 - **停止助手 / 启动助手**、**重启助手**（重新读取 `.env` 配置）。
 - **打开配置**（用默认编辑器打开 `.env`）、**日志**（打开 `logs` 文件夹）。
 - 顶部橙色区域提醒全部接管模式的隐私边界。若切换到独立机器人模式，提醒会变为蓝色白名单说明。
@@ -59,6 +60,41 @@
 这会把同一个启动器加入当前用户的 Startup 文件夹，下次登录后自动在右下角出现图标。只希望手动启动时不要运行此命令；要取消登录启动，删除 Startup 文件夹中的 `Signal DeepSeek 助手.lnk` 即可。
 
 开发/排查时可运行 `.\run-tray.ps1 -Show` 让窗口启动时可见，或加 `-NoAutostart` 只打开托盘/面板而不启动服务。普通使用请不要加参数。GUI 运行期间不要再启动另一个 `.\run.ps1 serve`，两者会争用同一 Signal 端口。
+
+## 对话目标：独立 DeepSeek 或 DSH 工作区 Session
+
+托盘控制面板的 **对话目标** 卡片提供：
+
+- **对话后端**：`独立 DeepSeek 对话`（原有行为，直接调 DeepSeek API，历史在桥接 SQLite）或 `DSH 工作区会话`。
+- **工作区**：当前 DSH 的工作区标题与路径。
+- **Session**：`自动 · 最后一个活跃 Session`，或工作区内具体某条 Session（标题、短 ID、运行状态；归档的不列出）。
+- **应用并重启**：选择保存到本机 `state/chat-target.json`（未提交）并自动重启助手。默认仍是独立 DeepSeek，直到在 UI 选择 DSH 目标。
+
+DSH 模式链路：
+
+```text
+手机 Note to Self（无前缀正文）
+  → Signal 桥接（前缀防环、去重、旧笔记过滤保持不变）
+  → 本机回环 DSH Host 适配器（Bearer token）
+  → 工作区 Session（auto 每次解析最近更新的非空未归档 Session）
+  → 该 Session 原有上下文、模型、agent preset、工具与权限
+  → 只提取本轮最终 assistant 文本
+  → deepseek-harness-work: 前缀 → Note to Self
+```
+
+- DSH 模式不再使用桥接 SQLite 的聊天历史，也不把回答重复存进桥接历史；**DSH Session 日志是唯一历史**。SQLite 只保留 Signal 去重/路由。手机消息会出现在桌面 DSH 的同一 Session。
+- 用 `queue` 投递：若 Session 正忙，先等当前任务结束，再取空闲游标提交手机消息，避免把桌面别的轮次输出发给手机。只回传最终可见文本，不转发思考、工具调用和中间事件。
+- 工具审批/用户提问（`input-required`）会在手机提示去桌面处理，不会自动批准；超时也会提示任务可能仍在桌面运行。
+- 仍需原有全部接管所有者/白名单与防环；消息和最终回答会进入 DSH Session 日志，并由该 Session 的模型处理。
+
+### DSH Host 适配插件
+
+源码在 [dsh_adapter](dsh_adapter)，已通过 DSH Plugin Manager 作为本地目录安装到当前 desktop profile（`@local/dsh-signal-bridge-adapter`），即时生效且重启后保留。换机器可在 DSH Plugins 页面添加本地目录 `dsh_adapter`。
+
+- 只绑定 `127.0.0.1:18766`；每次激活生成随机 256 位令牌写入 `state/dsh-adapter.token`（忽略提交）。Python 通过 `Authorization: Bearer` 访问，不要分享该文件。
+- 插件使用 DSH 现有 `workspaceController`、`sessionController`、`sessionQuery`，不直接写 Session JSONL，也不需要浏览器 Cookie/启动令牌。
+- 回环接口：`GET /v1/health`、`GET /v1/targets`、`POST /v1/prompt`、`POST /v1/create-session`。设置项见 `.env.example` 的 `DSH_ADAPTER_URL` / `DSH_ADAPTER_TOKEN_FILE` / `DSH_REQUEST_TIMEOUT_SECONDS`。
+- 若显示“DSH 适配器不可用”：确认 DSH 运行、插件启用后点“刷新列表”；仍可切回独立 DeepSeek。不要把适配器端口暴露到局域网/公网。
 
 ## 工作方式
 
@@ -288,6 +324,7 @@ signal_deepseek/
   config.py       从 .env/环境变量读取并校验配置
   deepseek.py     DeepSeek Chat Completions + /models 鉴权检查
   signal_cli.py   signal-cli 启动、CLI send、HTTP JSON-RPC、SSE、链接二维码
+  dsh_bridge.py   对话目标持久化、DSH 回环适配客户端、DSH Session 聊天后端
   bridge.py       入站过滤、白名单、去重、历史、分段与错误处理
   store.py        SQLite 历史和已处理消息
   runtime.py      定位/校验固定版本 JRE 与 signal-cli，直接启动可终止的 JVM
@@ -308,6 +345,7 @@ signal-deepseek.cmd  cmd.exe 备用入口
 Signal DeepSeek 助手.lnk  项目内托盘启动快捷方式
 assets/           app.ico / app.png 应用与托盘图标
 docs/             UI 预览图等文档资源
+dsh_adapter/      DSH Host-only 本地适配插件
 .env.example      配置模板；.env 是本机实际配置（忽略提交）
 runtime/          已安装的 JRE/signal-cli 与校验过的下载缓存（忽略提交）
 state/            Signal 账号密钥、SQLite 历史/去重数据库、临时二维码（忽略提交）
@@ -332,4 +370,4 @@ logs/             signal-cli daemon 日志（忽略提交）
 .\scripts\test.ps1
 ```
 
-自动化测试不访问真实 DeepSeek、不发送真实 Signal 消息，共 130 项。在原有配置、DeepSeek、Signal、self-chat、分段与去重测试之外，新增托盘图标生成与状态徽标、启动参数默认隐藏/自动启动、单实例互斥、SQLite 只读计数、GUI 渲染必须更新 pystray `icon` 的回归测试、后台服务状态转换/停止/清理/启动失败、异常自动重试调度测试。另已用真实的 JRE 25 + signal-cli 0.14.11、真实手机、真实 DeepSeek 与 Signal 账号验证关联二维码、Note to Self 单向推送和 self-chat 双向回复，并验证托盘应用默认启动无可见窗口、后台服务健康运行及通知区域出现绿色运行徽标；独立机器人模式仍需第二账号才能真实联调。
+自动化测试不访问真实 DeepSeek、不发送真实 Signal 消息，共 134 项。在原有配置、DeepSeek、Signal、self-chat、分段与去重测试之外，新增 DSH 目标持久化/后端选择、DSH 非 OK 结果处理、DSH 模式不重复写历史，以及托盘图标、状态徽标、单实例、服务生命周期、自动重试等 GUI 测试。另已真实验证：DSH 适配器列出当前工作区及 Session；在独立新建的测试 Session 中提交提示词并提取最终回答 `DSH_SIGNAL_ADAPTER_OK`；Python 后端在同一 Session 第二轮回忆出第一轮内容；托盘 UI 显示适配器已连接和工作区/Session 选择控件。独立机器人模式仍需第二账号真实联调。
